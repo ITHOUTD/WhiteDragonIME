@@ -1,0 +1,115 @@
+--- a/src/rime/dict/user_dictionary.cc
++++ b/src/rime/dict/user_dictionary.cc
+@@ -24,7 +24,16 @@
+ 
+ namespace rime {
+ 
++// Very long learned entries can be reached through exponentially many
++// combinations of abbreviated and corrected spellings of the same code.
++constexpr size_t kLongUserLookupMinBytes = 32;
++constexpr size_t kLongUserLookupNodeBudget = 512;
++
+ struct DfsState {
++  size_t remaining_nodes = 0;
++  bool limit_work = false;
++  bool budget_exhausted = false;
++  bool full_spelling_only = false;
+   size_t depth_limit;
+   size_t predict_word_from_depth;
+   TickCount present_tick;
+@@ -39,7 +48,8 @@
+   size_t depth() const { return code.size(); }
+ 
+   bool IsExactMatch(const string& prefix) {
+-    return boost::starts_with(key, prefix + '\t');
++    return key.size() > prefix.size() && key[prefix.size()] == '\t' &&
++           IsPrefixMatch(prefix);
+   }
+   bool IsPrefixMatch(const string& prefix) {
+     return boost::starts_with(key, prefix);
+@@ -217,6 +227,12 @@
+                                size_t current_pos,
+                                const string& current_prefix,
+                                DfsState* state) {
++  if (state->limit_work && state->remaining_nodes == 0) {
++    state->budget_exhausted = true;
++    return;
++  }
++  if (state->limit_work)
++    --state->remaining_nodes;
+   auto index = syll_graph.indices.find(current_pos);
+   if (index == syll_graph.indices.end()) {
+     return;
+@@ -232,11 +248,22 @@
+       state->code.pop_back();
+     }
+     BOOST_SCOPE_EXIT_END
+-    if (!TranslateCodeToString(state->code, &prefix))
++    const auto [entry, inserted] = rev_syllabary_.try_emplace(spelling.first);
++    if (inserted)
++      entry->second = table_->GetSyllableById(spelling.first);
++    const string& syllable = entry->second;
++    if (syllable.empty())
+       continue;
++    prefix.assign(current_prefix);
++    prefix.append(syllable).push_back(' ');
+     for (size_t i = 0; i < spelling.second.size(); ++i) {
+       auto props = spelling.second[i];
+       if (i > 0 && props->type >= kAbbreviation)
++        continue;
++      if (state->full_spelling_only &&
++          (props->is_correction || props->type >= kAbbreviation ||
++           (props->type == kNormalSpelling &&
++            props->end_pos - current_pos < syllable.size())))
+         continue;
+       state->credibility.push_back(state->credibility.back() +
+                                    props->credibility);
+@@ -293,6 +320,8 @@
+         if ((!state->depth_limit || state->depth() < state->depth_limit) &&
+             state->IsPrefixMatch(prefix)) {  // 'b |e ' vs. 'b e f \tBefore'
+           DfsLookup(syll_graph, end_pos, prefix, state);
++          if (state->budget_exhausted)
++            return;
+         }
+       }
+     }
+@@ -320,17 +349,29 @@
+   if (!table_ || !prism_ || !loaded() ||
+       start_pos >= syll_graph.interpreted_length)
+     return nullptr;
+-  DfsState state;
+-  state.depth_limit = depth_limit;
+-  state.predict_word_from_depth = predict_word_from_depth;
+   FetchTickCount();
+-  state.present_tick = tick_ + 1;
+-  state.credibility.push_back(initial_credibility);
+-  state.quality_len.push_back(0.0);
+-  state.accessor = db_->Query("");
+-  state.accessor->Jump(" ");  // skip metadata
+-  string prefix;
+-  DfsLookup(syll_graph, start_pos, prefix, &state);
++  auto lookup = [&](bool full_spelling_only) {
++    DfsState state;
++    state.full_spelling_only = full_spelling_only;
++    state.limit_work = !full_spelling_only &&
++        syll_graph.interpreted_length - start_pos >= kLongUserLookupMinBytes;
++    state.remaining_nodes = kLongUserLookupNodeBudget;
++    state.depth_limit = depth_limit;
++    state.predict_word_from_depth = predict_word_from_depth;
++    state.present_tick = tick_ + 1;
++    state.credibility.push_back(initial_credibility);
++    state.quality_len.push_back(0.0);
++    state.accessor = db_->Query("");
++    state.accessor->Jump(" ");  // skip metadata
++    DfsLookup(syll_graph, start_pos, "", &state);
++    return state;
++  };
++  auto state = lookup(false);
++  // In a dense graph, finish the personal dictionary lookup using full
++  // spellings. The main dictionary and the sentence composer still use the
++  // original graph, including correction and abbreviation edges.
++  if (state.budget_exhausted)
++    state = lookup(true);
+   if (state.query_result.empty())
+     return nullptr;
+   // sort each group of homophones by weight

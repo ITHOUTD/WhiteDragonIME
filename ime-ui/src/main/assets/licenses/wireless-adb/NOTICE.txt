@@ -1,0 +1,12 @@
+Wireless ADB support reuses Shizuku code under the Apache License, Version 2.0.
+Project contributors: RikkaApps/Shizuku. Source revision: b844bc491f1790c72328e1a8e5b2349f8978f0ea.
+https://github.com/RikkaApps/Shizuku/tree/b844bc491f1790c72328e1a8e5b2349f8978f0ea
+
+The pairing JNI source and ADB protocol were adapted to the app's package and local-only use.
+The ADB identity and discovery code were adapted to the app's lifecycle, storage and UI.
+The optional guard client and the compatible third-party broker use the published Shizuku API SDK.
+Binder forwarding in the broker follows RikkaApps/Shizuku-API (MIT). See Shizuku-API-MIT.txt.
+https://github.com/RikkaApps/Shizuku-API
+
+Other included libraries: BoringSSL, Conscrypt and Bouncy Castle.
+The corresponding license texts are in this directory.

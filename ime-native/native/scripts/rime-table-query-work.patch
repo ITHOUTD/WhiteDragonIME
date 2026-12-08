@@ -1,0 +1,207 @@
+--- a/src/rime/dict/table.h
++++ b/src/rime/dict/table.h
+@@ -9,6 +9,7 @@
+ #define RIME_TABLE_H_
+ 
+ #include <cstring>
++#include <array>
+ #include <rime/common.h>
+ #include <rime/dict/mapped_file.h>
+ #include <rime/dict/vocabulary.h>
+@@ -104,15 +105,15 @@
+ class TableAccessor {
+  public:
+   TableAccessor() = default;
+-  TableAccessor(const Code& index_code,
++  TableAccessor(Code index_code,
+                 const List<table::Entry>* entries,
+                 double credibility = 0.0,
+                 double quality_len = 0.0);
+-  TableAccessor(const Code& index_code,
++  TableAccessor(Code index_code,
+                 const Array<table::Entry>* entries,
+                 double credibility = 0.0,
+                 double quality_len = 0.0);
+-  TableAccessor(const Code& index_code,
++  TableAccessor(Code index_code,
+                 const table::TailIndex* code_map,
+                 double credibility = 0.0,
+                 double quality_len = 0.0);
+@@ -165,21 +166,27 @@
+   size_t level() const { return level_; }
+ 
+   double credibility_sum() const {
+-    return credibility_.empty() ? 0 : credibility_.back();
++    return level_ ? path_[level_ - 1].credibility : 0;
+   }
+   double quality_len_sum() const {
+-    return quality_len_.empty() ? 0 : quality_len_.back();
++    return level_ ? path_[level_ - 1].quality_len : 0;
+   }
+-  size_t last_pos() const { return last_pos_.empty() ? 0 : last_pos_.back(); }
+-
+- protected:
++  size_t last_pos() const { return level_ ? path_[level_ - 1].last_pos : 0; }
++
++ private:
++  struct Step {
++    SyllableId syllable = 0;
++    double credibility = 0;
++    double quality_len = 0;
++    size_t last_pos = 0;
++  };
++
++  // The on-disk trie indexes exactly three syllables; copies in the lookup
++  // queue can keep their state inline instead of allocating four vectors.
+   size_t level_ = 0;
+-  Code index_code_;
+-  vector<double> credibility_;
+-  vector<double> quality_len_;
+-  vector<size_t> last_pos_;
+-
+- private:
++  std::array<Step, Code::kIndexCodeMaxLength> path_{};
++
++  Code IndexCode(SyllableId suffix = -1) const;
+   bool Walk(SyllableId syllable_id);
+ 
+   table::HeadIndex* lv1_index_ = nullptr;
+--- a/src/rime/dict/table.cc
++++ b/src/rime/dict/table.cc
+@@ -21,31 +21,31 @@
+ const char kTableFormatPrefix[] = "Rime::Table/";
+ const size_t kTableFormatPrefixLen = sizeof(kTableFormatPrefix) - 1;
+ 
+-TableAccessor::TableAccessor(const Code& index_code,
++TableAccessor::TableAccessor(Code index_code,
+                              const List<table::Entry>* list,
+                              double credibility,
+                              double quality_len)
+-    : index_code_(index_code),
++    : index_code_(std::move(index_code)),
+       entries_(list->at.get()),
+       size_(list->size),
+       credibility_(credibility),
+       quality_len_(quality_len) {}
+ 
+-TableAccessor::TableAccessor(const Code& index_code,
++TableAccessor::TableAccessor(Code index_code,
+                              const Array<table::Entry>* array,
+                              double credibility,
+                              double quality_len)
+-    : index_code_(index_code),
++    : index_code_(std::move(index_code)),
+       entries_(array->at),
+       size_(array->size),
+       credibility_(credibility),
+       quality_len_(quality_len) {}
+ 
+-TableAccessor::TableAccessor(const Code& index_code,
++TableAccessor::TableAccessor(Code index_code,
+                              const table::TailIndex* code_map,
+                              double credibility,
+                              double quality_len)
+-    : index_code_(index_code),
++    : index_code_(std::move(index_code)),
+       long_entries_(code_map->at),
+       size_(code_map->size),
+       credibility_(credibility),
+@@ -106,11 +106,9 @@
+   if (!Walk(syllable_id)) {
+     return false;
+   }
++  path_[level_] = {syllable_id, credibility_sum() + credibility,
++                  quality_len_sum() + quality_len, last_pos};
+   ++level_;
+-  index_code_.push_back(syllable_id);
+-  credibility_.push_back(credibility_sum() + credibility);
+-  quality_len_.push_back(quality_len_sum() + quality_len);
+-  last_pos_.push_back(last_pos);
+   return true;
+ }
+ 
+@@ -118,21 +116,11 @@
+   if (level_ == 0)
+     return false;
+   --level_;
+-  if (index_code_.size() > level_) {
+-    index_code_.pop_back();
+-    credibility_.pop_back();
+-    quality_len_.pop_back();
+-    last_pos_.pop_back();
+-  }
+   return true;
+ }
+ 
+ void TableQuery::Reset() {
+   level_ = 0;
+-  index_code_.clear();
+-  credibility_.clear();
+-  quality_len_.clear();
+-  last_pos_.clear();
+ }
+ 
+ inline static bool node_less(const table::TrunkIndexNode& a,
+@@ -182,8 +170,13 @@
+   return true;
+ }
+ 
+-inline static Code add_syllable(Code code, SyllableId syllable_id) {
+-  code.push_back(syllable_id);
++Code TableQuery::IndexCode(SyllableId suffix) const {
++  Code code;
++  code.reserve(level_ + (suffix >= 0));
++  for (size_t i = 0; i < level_; ++i)
++    code.push_back(path_[i].syllable);
++  if (suffix >= 0)
++    code.push_back(suffix);
+   return code;
+ }
+ 
+@@ -197,7 +190,9 @@
+         syllable_id >= static_cast<SyllableId>(lv1_index_->size))
+       return TableAccessor();
+     auto node = &lv1_index_->at[syllable_id];
+-    return TableAccessor(add_syllable(index_code_, syllable_id), &node->entries,
++    if (node->entries.size == 0)
++      return TableAccessor();
++    return TableAccessor(IndexCode(syllable_id), &node->entries,
+                          credibility, quality_len);
+   } else if (level_ == 1 || level_ == 2) {
+     auto index = (level_ == 1) ? lv2_index_ : lv3_index_;
+@@ -206,12 +201,14 @@
+     auto node = find_node(index->begin(), index->end(), syllable_id);
+     if (node == index->end())
+       return TableAccessor();
+-    return TableAccessor(add_syllable(index_code_, syllable_id), &node->entries,
++    if (node->entries.size == 0)
++      return TableAccessor();
++    return TableAccessor(IndexCode(syllable_id), &node->entries,
+                          credibility, quality_len);
+   } else if (level_ == 3) {
+-    if (!lv4_index_)
++    if (!lv4_index_ || lv4_index_->size == 0)
+       return TableAccessor();
+-    return TableAccessor(index_code_, lv4_index_, credibility, quality_len);
++    return TableAccessor(IndexCode(), lv4_index_, credibility, quality_len);
+   }
+   return TableAccessor();
+ }
+@@ -588,7 +585,7 @@
+     if (query.level() == Code::kIndexCodeMaxLength) {
+       TableAccessor accessor(query.Access(-1));
+       if (!accessor.exhausted()) {
+-        (*result)[current_pos].push_back(accessor);
++        (*result)[current_pos].push_back(std::move(accessor));
+       }
+       continue;
+     }
+@@ -615,7 +612,7 @@
+         TableAccessor accessor =
+             query.Access(syll_id, next_credibility, delta_quality_len);
+         if (!accessor.exhausted()) {
+-          (*result)[end_pos].push_back(accessor);
++          (*result)[end_pos].push_back(std::move(accessor));
+         }
+         if (end_pos < syll_graph.interpreted_length &&
+             query.Advance(syll_id, next_credibility, delta_quality_len,
